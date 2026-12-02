@@ -826,6 +826,44 @@ Describe 'Hook 事件（runlog\events.jsonl）' {
         }
     }
 
+    It '沒有 rollout 的 hook session 會被標記為遠端' {
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('crl-remote-' + [guid]::NewGuid().ToString('N'))
+        $sessions = Join-Path $tmp 'sessions'
+        $runlog = Join-Path $tmp 'runlog'
+        New-Item -ItemType Directory -Force -Path $sessions, $runlog | Out-Null
+        try {
+            $localId = '01a23334-58a9-7122-ad31-b4b517090ff0'
+            $remoteId = '01a2338b-e549-7ff3-88b8-2bbfc5c0141e'
+            Set-Content -LiteralPath (Join-Path $sessions "rollout-2026-12-02T04-03-19-$localId.jsonl") -Value '{}'
+            $lines = @(
+                ('{"hook_event_name":"SessionStart","session_id":"' + $localId + '","cwd":"C:\\p","source":"startup","logged_at":"2026-12-02T04:03:19Z"}'),
+                ('{"hook_event_name":"SessionStart","session_id":"' + $remoteId + '","cwd":"F:\\p","source":"startup","logged_at":"2026-12-02T05:38:58Z"}')
+            )
+            Set-Content -LiteralPath (Join-Path $runlog 'events.jsonl') -Encoding utf8 -Value $lines
+            $ev = @(Get-HookEvents -Path (Get-HookLogPath $sessions) -RolloutRoot $sessions)
+            $ev | Should -HaveCount 2
+            ($ev | Where-Object SessionId -eq $localId).Remote | Should -BeFalse
+            ($ev | Where-Object SessionId -eq $remoteId).Remote | Should -BeTrue
+        } finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force
+        }
+    }
+
+    It 'Get-RolloutSessionIdSet 從檔名取得 session ID' {
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('crl-sidset-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+        try {
+            $id = '01a2338b-e549-7ff3-88b8-2bbfc5c0141e'
+            Set-Content -LiteralPath (Join-Path $tmp "rollout-2026-12-02T05-38-58-$id.jsonl") -Value '{}'
+            Set-Content -LiteralPath (Join-Path $tmp 'notes.jsonl') -Value '{}'
+            $set = Get-RolloutSessionIdSet -Root $tmp
+            $set.Contains($id) | Should -BeTrue
+            $set.Count | Should -Be 1
+        } finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force
+        }
+    }
+
     It 'SessionStart 會進入時間軸，-NoActivity 可關閉' {
         $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('crl-hooksession2-' + [guid]::NewGuid().ToString('N'))
         $sessions = Join-Path $tmp 'sessions'
@@ -927,5 +965,23 @@ Describe '雲端環境偵測（exec-server --remote）' {
         $lines.Count | Should -BeGreaterThan 1
         $lines[0] | Should -Match '雲端環境'
         $lines[0] | Should -Match 'ccarenv_x'
+    }
+
+    It 'Select-NewCloudSessions 只回傳未提示過的 pid' {
+        $seen = [System.Collections.Generic.HashSet[int]]::new()
+        [void]$seen.Add(1)
+        $sessions = @(
+            [pscustomobject]@{ ProcessId = 1; EnvironmentId = 'a' },
+            [pscustomobject]@{ ProcessId = 2; EnvironmentId = 'b' }
+        )
+        $new = @(Select-NewCloudSessions $sessions $seen)
+        $new | Should -HaveCount 1
+        $new[0].ProcessId | Should -Be 2
+    }
+
+    It 'Format-SessionOriginSuffix 只在沒有本機 rollout 時加註' {
+        Format-SessionOriginSuffix ([pscustomobject]@{ Kind = 'session'; SessionEvent = 'SessionStart'; Remote = $false }) | Should -Be ''
+        Format-SessionOriginSuffix ([pscustomobject]@{ Kind = 'session'; SessionEvent = 'SessionStart'; Remote = $true }) | Should -Match '無本機 rollout'
+        Format-SessionOriginSuffix ([pscustomobject]@{ Kind = 'session'; SessionEvent = 'SessionEnd'; Remote = $true }) | Should -Match '遠端'
     }
 }

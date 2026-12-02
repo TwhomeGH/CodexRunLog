@@ -1,5 +1,21 @@
 # Codex 運行日誌 — 改動說明
 
+## 2026.12.02 05:58 標示遠端會話並在監看期間重查雲端環境
+
+**類型**: 功能 · **檔案**: `CodexRunLog.ps1`
+
+### 問題 - 雲端／Work 介面的會話只留下 SessionStart／SessionEnd，時間軸看起來空白，容易被誤判為漏抓；-Tail 也只在啟動時檢查雲端 exec-server
+
+### 根因 - 雲端工具與逐字稿都在遠端，不寫本機 rollout；原本的提示只在啟動時印一次
+
+### 修改 - Session 邊界若查不到本機 rollout，加註「可能在雲端／Work 介面」或「逐字稿與工具都在遠端」
+
+- `-Tail` 每 15 秒重查 `exec-server --remote`，新出現時再提示一次。
+
+**相關文件**: README.md、Docs/CodexRunLog.md
+
+---
+
 ## 2026.11.17 03:08 偵測雲端環境 session
 
 **類型**: 改進 · **檔案**: `CodexRunLog.ps1`

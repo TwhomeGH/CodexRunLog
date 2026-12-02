@@ -103,7 +103,7 @@ codex.exe … exec-server --concurrent-requests 32 \
   --environment-id ccarenv_b64_…
 ```
 
-這類會話的逐字稿與工具呼叫都在雲端，**不會寫入本機 rollout，也不經本機 hooks**，所以清單看不到任何內容。
+這類會話的逐字稿與工具呼叫都在雲端，**不會寫入本機 rollout**，工具事件也不經本機 hooks；較新的 Codex 仍會送出 `SessionStart`／`SessionEnd`，所以本機只看得到會話邊界。ChatGPT 的「工作」介面同樣在遠端執行，沒有 Local／Cloud 開關；要選 Local 必須切到 Codex 介面。
 
 工具會掃描執行中的 `codex.exe` 命令列，發現雲端 exec-server 時在輸出末尾提示：
 
@@ -112,9 +112,16 @@ codex.exe … exec-server --concurrent-requests 32 \
   這類對話不會寫入本機 rollout／hook。
 ```
 
+沒有本機 rollout 的會話邊界會加註來源，避免看起來像「什麼都沒抓到」：
+
+```text
+[Session 開始] startup  （無本機 rollout：可能在雲端／Work 介面）
+[Session 結束]  （無本機 rollout：逐字稿與工具都在遠端）
+```
+
 `-Diag` 會列出 PID、遠端 URL 與環境 ID。若要在本機留下逐字稿與指令，請在 Codex 新開對話時選擇 **Local** 環境。
 
-找不到 `sqlite3.exe` 時只比對 `session_index.jsonl`，不影響主流程；`-Tail` 只在啟動時檢查一次。
+找不到 `sqlite3.exe` 時只比對 `session_index.jsonl`，不影響主流程；`-Tail` 啟動時提示一次，之後每 15 秒重查，新出現的雲端 exec-server 會再提示。
 
 ---
 

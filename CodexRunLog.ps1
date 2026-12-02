@@ -467,6 +467,19 @@ function Get-RolloutFilesByActivity {
     return @($items | Sort-Object Key -Descending | ForEach-Object { $_.File })
 }
 
+# 從 rollout 檔名收集 session ID；用來判斷 hook 會話是否有本機逐字稿
+function Get-RolloutSessionIdSet {
+    param([string]$Root = $SessionsDir)
+    $ids = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (-not $Root -or -not (Test-Path -LiteralPath $Root)) { return ,$ids }
+    foreach ($f in (Get-RolloutFiles -Root $Root)) {
+        if ($f.Name -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$') {
+            [void]$ids.Add($Matches[1])
+        }
+    }
+    return ,$ids
+}
+
 function Test-HasCommand {
     param([string]$Line)
     return ($Line.IndexOf('exec_command') -ge 0) -or ($Line.IndexOf('shell_command') -ge 0)
@@ -851,9 +864,10 @@ function ConvertFrom-HookEvent {
 
 # 讀取 hook 事件；transcript 存在的會話交給 rollout（不重複輸出）
 function Get-HookEvents {
-    param([string]$Path = (Get-HookLogPath $SessionsDir))
+    param([string]$Path = (Get-HookLogPath $SessionsDir), [string]$RolloutRoot = $SessionsDir)
     if (-not (Test-Path -LiteralPath $Path)) { return @() }
     $out = [System.Collections.Generic.List[object]]::new()
+    $rolloutIds = $null
     try {
         foreach ($line in (Read-SharedLines $Path)) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -862,7 +876,13 @@ function Get-HookEvents {
             $tp = [string]$o.transcript_path
             if (-not $isSession -and $tp -and (Test-Path -LiteralPath $tp)) { continue }
             $ev = ConvertFrom-HookEvent $o
-            if ($ev) { $out.Add($ev) }
+            if ($ev) {
+                if ($ev.Kind -eq 'session') {
+                    if ($null -eq $rolloutIds) { $rolloutIds = Get-RolloutSessionIdSet -Root $RolloutRoot }
+                    $ev | Add-Member -NotePropertyName Remote -NotePropertyValue (-not $rolloutIds.Contains([string]$ev.SessionId)) -Force
+                }
+                $out.Add($ev)
+            }
         }
     } catch { Write-Verbose "hook 事件讀取失敗：$($_.Exception.Message)" }
     return $out.ToArray()
@@ -898,7 +918,7 @@ function Get-RecentEvents {
     [void](Join-EventsWithOutputs $events $outputs)
 
     # hook 事件：只補 rollout 沒有的會話（-NoActivity 時只保留指令）
-    foreach ($h in (Get-HookEvents -Path (Get-HookLogPath $Root))) {
+    foreach ($h in (Get-HookEvents -Path (Get-HookLogPath $Root) -RolloutRoot $Root)) {
         if (-not $script:Options.ShowActivity -and $h.Kind -ne 'command') { continue }
         $events.Add($h)
     }
@@ -974,6 +994,15 @@ function Show-Event {
 }
 
 # 非指令事件（檔案變更／MCP／Web 搜尋）的輸出
+# session 事件若沒有本機 rollout，補上來源說明（雲端／Work 介面不寫本機逐字稿）
+function Format-SessionOriginSuffix {
+    param($SessionEvent)
+    if (-not $SessionEvent -or $SessionEvent.Kind -ne 'session') { return '' }
+    if (-not $SessionEvent.Remote) { return '' }
+    if ($SessionEvent.SessionEvent -eq 'SessionEnd') { return '  （無本機 rollout：逐字稿與工具都在遠端）' }
+    return '  （無本機 rollout：可能在雲端／Work 介面）'
+}
+
 function Show-ActivityEvent {
     param($e)
     $ts = if ($e.Time) { $e.Time.ToString('yyyy/MM/dd HH:mm:ss') } else { '----/--/-- --:--:--' }
@@ -1022,12 +1051,13 @@ function Show-ActivityEvent {
             Write-TextBlock $e.Text '97'
         }
         'session' {
+            $suffix = Format-SessionOriginSuffix $e
             if ($e.SessionEvent -eq 'SessionStart') {
                 $detail = ''
                 if ($e.SessionSource) { $detail = "  $($e.SessionSource)" }
-                Write-Host ('  ' + (Color '36' '[Session 開始]') + (Color '90' $detail))
+                Write-Host ('  ' + (Color '36' '[Session 開始]') + (Color '90' ($detail + $suffix)))
             } else {
-                Write-Host ('  ' + (Color '90' '[Session 結束]'))
+                Write-Host ('  ' + (Color '90' ('[Session 結束]' + $suffix)))
             }
         }
         default {
@@ -1374,6 +1404,13 @@ function Format-CloudSessionNotice {
     return $lines.ToArray()
 }
 
+# 只回傳尚未提示過的雲端 exec-server（依 process id）
+function Select-NewCloudSessions {
+    param($Sessions, $SeenPids)
+    if (-not $Sessions) { return @() }
+    return @($Sessions | Where-Object { -not $SeenPids.Contains([int]$_.ProcessId) })
+}
+
 function Show-CloudNotice {
     param($Lines)
     if (-not $Lines -or $Lines.Count -eq 0) { return }
@@ -1560,7 +1597,8 @@ if ($null -eq $latestEvent) { $latestEvent = Get-MaxEventTime $events }
 
 # 覆蓋率檢查：本機是否有本清單看不到的較新會話
 $coverageNotice = @(Format-CoverageNotice (Get-AppSessionActivity -SessionsRoot $SessionsDir) $latestEvent)
-$cloudNotice = @(Format-CloudSessionNotice (Get-CloudExecSessions))
+$cloudSessions = @(Get-CloudExecSessions)
+$cloudNotice = @(Format-CloudSessionNotice $cloudSessions)
 
 if (-not $Tail) {
     # 由舊到新輸出：最新永遠在最下方，與 -Tail 一致
@@ -1606,9 +1644,31 @@ if ($null -ne $watcher) {
 $idleShown = $false
 $ticks = 0
 $pollSeconds = [Math]::Min(2, $pollCap)
+$seenCloudPids = [System.Collections.Generic.HashSet[int]]::new()
+foreach ($s in $cloudSessions) { [void]$seenCloudPids.Add([int]$s.ProcessId) }
+$lastCloudProbe = [DateTime]::UtcNow
+$cloudProbeSeconds = 15
 
 try {
     while ($true) {
+        # 雲端 exec-server 可能在監看期間才啟動；定期重查，新出現時提示一次
+        $nowUtc = [DateTime]::UtcNow
+        if (($nowUtc - $lastCloudProbe).TotalSeconds -ge $cloudProbeSeconds) {
+            $lastCloudProbe = $nowUtc
+            $currentCloud = @(Get-CloudExecSessions)
+            $newCloud = @(Select-NewCloudSessions $currentCloud $seenCloudPids)
+            if ($newCloud.Count -gt 0) {
+                foreach ($s in $newCloud) { [void]$seenCloudPids.Add([int]$s.ProcessId) }
+                Write-Host ''
+                Write-Host (Color '96' 'ℹ 偵測到新的雲端 exec-server：')
+                Show-CloudNotice @(Format-CloudSessionNotice $newCloud)
+            }
+            $currentPids = @($currentCloud | ForEach-Object { [int]$_.ProcessId })
+            foreach ($procId in @($seenCloudPids)) {
+                if ($currentPids -notcontains $procId) { [void]$seenCloudPids.Remove($procId) }
+            }
+        }
+
         if ($null -ne $watcher) {
             # 1 秒 timeout 只為了讓 Ctrl+C 能及時中斷；真正的喚醒來自檔案變更事件
             $res = $watcher.WaitForChanged([System.IO.WatcherChangeTypes]::All, 1000)
